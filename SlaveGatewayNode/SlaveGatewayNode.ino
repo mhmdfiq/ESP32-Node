@@ -24,6 +24,7 @@
 // COMMUNICATION
 // ===============================
 #define COMM_TIMEOUT 15000
+#define ESPNOW_CHANNEL 5
 
 unsigned long lastPacketTime = 0;
 unsigned long lastBlinkTime = 0;
@@ -115,8 +116,8 @@ void setup() {
   uint8_t primaryChannel = 0;
   wifi_second_chan_t secondaryChannel;
 
-  if (esp_wifi_set_channel(5, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
-    Serial.println("Failed to set ESP-NOW channel 5");
+  if (esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+    Serial.println("Failed to set ESP-NOW channel");
     while (true) delay(1000);
   }
 

@@ -4,10 +4,10 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-
-const char* WIFI_SSID = "His Maxis_2.4G";
-const char* WIFI_PASSWORD = "03080103";
-
+#include <math.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
 
 // ===============================
 // LORA PINS
@@ -15,6 +15,9 @@ const char* WIFI_PASSWORD = "03080103";
 #define LORA_SS   5
 #define LORA_RST  14
 #define LORA_DIO0 26
+
+// Both ESP-NOW nodes must use this same channel. No router connection is needed.
+#define ESPNOW_CHANNEL 5
 
 // ===============================
 // ESP-NOW SLAVE MAC ADDRESS
@@ -78,6 +81,48 @@ double packetLossPercent() {
   return (double)packetsLost * 100.0 / (double)packetsExpected;
 }
 
+bool isValidCalibrationRequestId(const char *requestId) {
+  if (strlen(requestId) != 32) return false;
+  for (size_t i = 0; i < 32; i++) {
+    if (!isxdigit((unsigned char)requestId[i])) return false;
+  }
+  return true;
+}
+
+void forwardSerialCalibrationCommand() {
+  if (!Serial.available()) return;
+
+  String command = Serial.readStringUntil('\n');
+  command.trim();
+  if (!command.startsWith("CALIBRATE,")) return;
+
+  char requestId[33] = {0};
+  float referenceDistanceCm = 0.0f;
+  int parsed = sscanf(
+    command.c_str(),
+    "CALIBRATE,%32[^,],%f",
+    requestId,
+    &referenceDistanceCm
+  );
+  if (parsed != 2 || !isValidCalibrationRequestId(requestId) ||
+      !isfinite(referenceDistanceCm) ||
+      referenceDistanceCm < 1.0f || referenceDistanceCm > 500.0f) {
+    Serial.println("Rejected invalid serial calibration command.");
+    return;
+  }
+
+  String loraCommand = String("CALIBRATE,") + requestId + "," +
+    String(referenceDistanceCm, 2);
+  LoRa.beginPacket();
+  LoRa.print(loraCommand);
+  int result = LoRa.endPacket();
+  if (result == 1) {
+    Serial.printf("Forwarded calibration request %s over LoRa\n", requestId);
+  } else {
+    Serial.println("LoRa calibration command transmission failed.");
+  }
+}
+
 // ===============================
 // ESP-NOW SEND CALLBACK
 // ESP32 CORE 3.x
@@ -102,7 +147,7 @@ void setup() {
 
   Serial.begin(115200);
 
-  // WiFi initialization
+  // Start the Wi-Fi radio in station mode for ESP-NOW only.
   WiFi.mode(WIFI_STA);
 
   Serial.println();
@@ -111,31 +156,16 @@ void setup() {
   Serial.print("Master MAC: ");
   Serial.println(WiFi.macAddress());
 
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Connecting to Wi-Fi");
-
-  unsigned long wifiStart = millis();
-  while (WiFi.status() != WL_CONNECTED &&
-        millis() - wifiStart < 20000) {
-    delay(500);
-    Serial.print(".");
-  }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("\nWi-Fi connection failed; stopping setup.");
+  if (esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+    Serial.println("Failed to set ESP-NOW channel");
     while (true) delay(1000);
   }
 
   uint8_t channel = 0;
   wifi_second_chan_t secondaryChannel;
   if (esp_wifi_get_channel(&channel, &secondaryChannel) == ESP_OK) {
-    Serial.printf("\nMaster Wi-Fi channel: %u\n", channel);
+    Serial.printf("ESP-NOW channel: %u\n", channel);
   }
-  
-  Serial.print("Master IP: ");
-  Serial.println(WiFi.localIP());
-  Serial.print("Master gateway: ");
-  Serial.println(WiFi.gatewayIP());
 
 
   // Initialize ESP-NOW
@@ -155,7 +185,7 @@ void setup() {
     6
   );
 
-  peerInfo.channel = 0;
+  peerInfo.channel = ESPNOW_CHANNEL;
   peerInfo.encrypt = false;
 
   if (esp_now_add_peer(&peerInfo) != ESP_OK) {
@@ -189,6 +219,9 @@ void setup() {
 // ===============================
 void loop() {
 
+  // Calibration commands arrive from the VM over the USB serial bridge.
+  forwardSerialCalibrationCommand();
+
   int packetSize = LoRa.parsePacket();
 
   if (packetSize) {
@@ -199,25 +232,32 @@ void loop() {
       message += (char)LoRa.read();
     }
 
+    if (message.startsWith("CALIBRATION_ACK,")) {
+      Serial.println(message);
+      return;
+    }
+
     unsigned long packetNumber;
     float rawDistance;
     float filteredDistance;
     float waterLevel;
     float rateOfRise;
+    float referenceDistanceCm;
     char riskLevel[15];
 
     int parsed = sscanf(
       message.c_str(),
-      "%lu,%f,%f,%f,%f,%14s",
+      "%lu,%f,%f,%f,%f,%f,%14s",
       &packetNumber,
       &rawDistance,
       &filteredDistance,
       &waterLevel,
       &rateOfRise,
+      &referenceDistanceCm,
       riskLevel
     );
 
-    if (parsed == 6) {
+    if (parsed == 7) {
 
       bool validRisk =
         strcmp(riskLevel, "LOW") == 0 ||
@@ -307,6 +347,7 @@ void loop() {
         "\"filtered_distance\":%.2f,"
         "\"water_level\":%.2f,"
         "\"rate_of_rise\":%.2f,"
+        "\"reference_distance_cm\":%.2f,"
         "\"device_risk\":\"%s\","
         "\"rssi\":%d}\n",
         (unsigned long)outgoingData.packetNumber,
@@ -318,6 +359,7 @@ void loop() {
         outgoingData.filteredDistance,
         outgoingData.waterLevel,
         outgoingData.rateOfRise,
+        referenceDistanceCm,
         outgoingData.riskLevel,
         rssi
       );
